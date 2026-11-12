@@ -17,14 +17,18 @@ export default function OverviewPage({
   onWindowRange,
   onNavigate,
   onNotify,
+  onAlertUpdated,
   selectedAlert: propSelectedAlert,
   onSelectAlert: propOnSelectAlert,
 }) {
   const { stats, points, alerts, stream, breakdown, latency, error, newIds } = data;
   const [localSelectedAlert, setLocalSelectedAlert] = useState(null);
 
-  const selectedAlert = propSelectedAlert !== undefined ? propSelectedAlert : localSelectedAlert;
+  const rawSelectedAlert = propSelectedAlert !== undefined ? propSelectedAlert : localSelectedAlert;
   const setSelectedAlert = propOnSelectAlert || setLocalSelectedAlert;
+  const selectedAlert = rawSelectedAlert
+    ? alerts.find((item) => item.transaction_id === rawSelectedAlert.transaction_id) || rawSelectedAlert
+    : null;
 
   const reference = points.length > 1 ? points[points.length - 2] : points[0];
   const previous = points.length > 2 ? points[points.length - 3] : null;
@@ -86,7 +90,7 @@ export default function OverviewPage({
           label="Montant intercepté"
           value={fmtMoneyCompact(stats?.fraud_amount)}
           tone="legit"
-          hint="Cumul des fraudes bloquées (rétention 24h)"
+          hint="Cumul total des fraudes bloquées"
         />
       </section>
 
@@ -167,6 +171,7 @@ export default function OverviewPage({
           alerts={alerts.slice(0, 5)}
           newIds={newIds}
           full={false}
+          threshold={model?.threshold}
           onSelectAlert={setSelectedAlert}
           selectedId={selectedAlert?.transaction_id}
           onNotify={onNotify}
@@ -186,6 +191,7 @@ export default function OverviewPage({
           onClose={() => setSelectedAlert(null)}
           model={model}
           onNotify={onNotify}
+          onAlertUpdated={onAlertUpdated}
         />
       )}
     </div>

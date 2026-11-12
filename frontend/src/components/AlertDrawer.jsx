@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fmtDateUTC, fmtMoney, fmtPct, getSeverity, pctWidth, shortId } from "../api.js";
+import { api, fmtDateUTC, fmtMoney, fmtPct, getSeverity, pctWidth, shortId } from "../api.js";
 import {
   IconCheck,
   IconClock,
@@ -16,21 +16,26 @@ const ACTION_TONES = {
   warning: { bg: "rgba(245, 158, 11, 0.15)", border: "rgba(245, 158, 11, 0.35)", text: "#fcd34d" },
 };
 
-export default function AlertDrawer({ alert, onClose, model, onNotify }) {
+export default function AlertDrawer({ alert, onClose, model, onNotify, onAlertUpdated }) {
   const [copiedId, setCopiedId] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
-  const [caseStatus, setCaseStatus] = useState(
-    alert?.status ? (typeof alert.status === "string" ? { label: alert.status, tone: "info" } : alert.status) : null
+  const [savingReview, setSavingReview] = useState(false);
+  const [caseStatus, setCaseStatus] = useState(() =>
+    alert?.review_status
+      ? { label: alert.review_status, tone: alert.review_tone || "info" }
+      : null
   );
-  const [note, setNote] = useState(alert?.note || "");
+  const [note, setNote] = useState(alert?.analyst_note || "");
   const panelRef = useRef(null);
 
   useEffect(() => {
     setCaseStatus(
-      alert?.status ? (typeof alert.status === "string" ? { label: alert.status, tone: "info" } : alert.status) : null
+      alert?.review_status
+        ? { label: alert.review_status, tone: alert.review_tone || "info" }
+        : null
     );
-    setNote(alert?.note || "");
-  }, [alert]);
+    setNote(alert?.analyst_note || "");
+  }, [alert?.transaction_id, alert?.review_status, alert?.review_tone, alert?.analyst_note]);
 
   // Focus trap, touche Echap et verrouillage du défilement
   useEffect(() => {
@@ -166,16 +171,39 @@ export default function AlertDrawer({ alert, onClose, model, onNotify }) {
     signals.push({ label: "Déviation statistique détectée par le modèle", tone: "info" });
   }
 
-  function handleCaseAction(label, tone, message) {
-    const nextStatus = { label, tone };
-    setCaseStatus(nextStatus);
-    if (alert) alert.status = nextStatus;
-    onNotify?.(`Dossier mis à jour: ${message}`, tone === "danger" ? "warning" : "success");
+  async function handleCaseAction(label, tone, message) {
+    if (!alert?.transaction_id || savingReview) return;
+    setSavingReview(true);
+    try {
+      const updated = await api(`/alerts/${encodeURIComponent(alert.transaction_id)}/review`, {
+        method: "PATCH",
+        body: { review_status: label, review_tone: tone },
+      });
+      setCaseStatus({ label, tone });
+      onAlertUpdated?.(updated);
+      onNotify?.(`Dossier mis à jour : ${message}`, tone === "danger" ? "warning" : "success");
+    } catch (err) {
+      onNotify?.(err.message || "Impossible d'enregistrer le statut.", "error");
+    } finally {
+      setSavingReview(false);
+    }
   }
 
-  function handleSaveNote() {
-    if (alert) alert.note = note;
-    onNotify?.("Dossier mis à jour: Note d'audit enregistrée.", "success");
+  async function handleSaveNote() {
+    if (!alert?.transaction_id || savingReview) return;
+    setSavingReview(true);
+    try {
+      const updated = await api(`/alerts/${encodeURIComponent(alert.transaction_id)}/review`, {
+        method: "PATCH",
+        body: { analyst_note: note },
+      });
+      onAlertUpdated?.(updated);
+      onNotify?.("Dossier mis à jour : note d'audit enregistrée.", "success");
+    } catch (err) {
+      onNotify?.(err.message || "Impossible d'enregistrer la note.", "error");
+    } finally {
+      setSavingReview(false);
+    }
   }
 
   return (

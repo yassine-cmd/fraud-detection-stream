@@ -47,3 +47,7 @@ CORS_ORIGINS = [
     ).split(",")
     if o.strip()
 ]
+
+# Clé optionnelle pour protéger les routes de mutation (/stream/control, /alerts/*/review).
+# Si vide (défaut dev/démo), les routes restent accessibles sans en-tête X-API-Key.
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()

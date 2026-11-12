@@ -56,6 +56,7 @@ export default function AlertsTable({
   alerts = [],
   newIds = new Set(),
   full = false,
+  threshold = 0.9447,
   onSelectAlert,
   selectedId,
   isFiltered = false,
@@ -156,6 +157,7 @@ export default function AlertsTable({
             </th>
             {full && <th>Modèle</th>}
             {full && <th>Décision</th>}
+            {onSelectAlert && <th>Audit</th>}
           </tr>
         </thead>
         <tbody>
@@ -174,16 +176,7 @@ export default function AlertsTable({
                   ${isSelected ? "is-selected" : ""}
                 `.trim()}
                 onClick={() => onSelectAlert?.(alert)}
-                tabIndex={isClickable ? 0 : undefined}
-                role={isClickable ? "button" : undefined}
                 aria-selected={isSelected}
-                aria-label={isClickable ? `Voir les détails de la transaction ${alert.transaction_id}` : undefined}
-                onKeyDown={(e) => {
-                  if (isClickable && (e.key === "Enter" || e.key === " ")) {
-                    e.preventDefault();
-                    onSelectAlert(alert);
-                  }
-                }}
               >
                 <td className="time-cell" title={alert.timestamp}>
                   {full ? `${alert.timestamp.slice(0, 10)} ` : ""}
@@ -207,7 +200,7 @@ export default function AlertsTable({
                   <div className="prob-cell">
                     <span className="prob-track">
                       <i
-                        className={probability >= 0.9447 ? "bar-danger" : "bar-safe"}
+                        className={probability >= threshold ? "bar-danger" : "bar-safe"}
                         style={{ width: pctWidth(probability) }}
                       />
                     </span>
@@ -220,6 +213,21 @@ export default function AlertsTable({
                     <span className={`decision-badge ${alert.decision === "ALLOWED" ? "badge-success" : "badge-danger"}`}>
                       {alert.decision || "BLOCKED"}
                     </span>
+                  </td>
+                )}
+                {isClickable && (
+                  <td>
+                    <button
+                      type="button"
+                      className="btn-tiny"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectAlert(alert);
+                      }}
+                      aria-label={`Inspecter la transaction ${alert.transaction_id}`}
+                    >
+                      Détails
+                    </button>
                   </td>
                 )}
               </tr>

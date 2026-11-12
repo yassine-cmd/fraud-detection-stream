@@ -104,6 +104,16 @@ class AlertOut(BaseModel):
     newbalanceDest: Optional[float] = None
     nameOrig: Optional[str] = None
     nameDest: Optional[str] = None
+    review_status: Optional[str] = None
+    review_tone: Optional[Literal["danger", "success", "warning", "info"]] = None
+    analyst_note: Optional[str] = None
+    reviewed_at: Optional[str] = None
+
+
+class AlertReviewIn(BaseModel):
+    review_status: Optional[str] = Field(None, max_length=64)
+    review_tone: Optional[Literal["danger", "success", "warning", "info"]] = None
+    analyst_note: Optional[str] = Field(None, max_length=1000)
 
 
 class StreamControlIn(BaseModel):

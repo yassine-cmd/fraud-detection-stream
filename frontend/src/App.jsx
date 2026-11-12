@@ -173,6 +173,7 @@ export default function App() {
                 onWindowRange={setWindowRange}
                 onNavigate={navigate}
                 onNotify={notify}
+                onAlertUpdated={data.updateAlert}
               />
             )}
             {tab === "live" && (
@@ -193,6 +194,7 @@ export default function App() {
                 newIds={data.newIds}
                 model={model}
                 onNotify={notify}
+                onAlertUpdated={data.updateAlert}
               />
             )}
             {tab === "test" && (

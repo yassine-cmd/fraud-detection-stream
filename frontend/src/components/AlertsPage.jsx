@@ -27,6 +27,7 @@ export default function AlertsPage({
   newIds,
   onNotify,
   model,
+  onAlertUpdated,
   selectedAlert: propSelectedAlert,
   onSelectAlert: propOnSelectAlert,
 }) {
@@ -37,8 +38,9 @@ export default function AlertsPage({
   const [isPaused, setIsPaused] = useState(false);
   const [frozenAlerts, setFrozenAlerts] = useState(null);
 
-  const selectedAlert = propSelectedAlert !== undefined ? propSelectedAlert : localSelectedAlert;
+  const rawSelectedAlert = propSelectedAlert !== undefined ? propSelectedAlert : localSelectedAlert;
   const setSelectedAlert = propOnSelectAlert || setLocalSelectedAlert;
+  const activeThreshold = Number(model?.threshold ?? 0.9447);
 
   function togglePause() {
     if (isPaused) {
@@ -53,6 +55,13 @@ export default function AlertsPage({
   }
 
   const activeAlerts = isPaused && frozenAlerts !== null ? frozenAlerts : alerts;
+  const selectedAlert = useMemo(() => {
+    if (!rawSelectedAlert) return null;
+    return (
+      activeAlerts.find((item) => item.transaction_id === rawSelectedAlert.transaction_id) ||
+      rawSelectedAlert
+    );
+  }, [activeAlerts, rawSelectedAlert]);
 
   const types = useMemo(() => [...new Set(activeAlerts.map((alert) => alert.type))].sort(), [activeAlerts]);
 
@@ -67,7 +76,7 @@ export default function AlertsPage({
       } else if (severityFilter === "MAJOR") {
         matchesSeverity = prob >= 0.97;
       } else if (severityFilter === "THRESHOLD") {
-        matchesSeverity = prob >= 0.9447;
+        matchesSeverity = prob >= activeThreshold;
       }
       const matchesSearch =
         !needle ||
@@ -79,7 +88,7 @@ export default function AlertsPage({
         String(alert.amount || "").includes(needle);
       return matchesType && matchesSeverity && matchesSearch;
     });
-  }, [activeAlerts, search, type, severityFilter]);
+  }, [activeAlerts, activeThreshold, search, type, severityFilter]);
 
   const isFiltered = search.trim().length > 0 || type !== "ALL" || severityFilter !== "ALL";
 
@@ -117,7 +126,7 @@ export default function AlertsPage({
     const lines = filtered.map((alert) => {
       const p = Number(alert.probability) || 0;
       const sev =
-        p >= 0.99 ? "Critique" : p >= 0.97 ? "Majeure" : p >= 0.9447 ? "Seuil" : getSeverity(p).label;
+        p >= 0.99 ? "Critique" : p >= 0.97 ? "Majeure" : p >= activeThreshold ? "Seuil" : getSeverity(p).label;
       return [
         alert.timestamp,
         alert.transaction_id,
@@ -302,6 +311,7 @@ export default function AlertsPage({
           alerts={filtered}
           newIds={isPaused ? new Set() : newIds}
           full
+          threshold={activeThreshold}
           onSelectAlert={setSelectedAlert}
           selectedId={selectedAlert?.transaction_id}
           isFiltered={isFiltered}
@@ -317,6 +327,7 @@ export default function AlertsPage({
           onClose={() => setSelectedAlert(null)}
           model={model}
           onNotify={onNotify}
+          onAlertUpdated={onAlertUpdated}
         />
       )}
     </div>

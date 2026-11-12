@@ -98,7 +98,15 @@ db.stats_buckets.createIndex({ bucket_start: 1 }, { background: true });
 
 applyRetention(db.transactions, "scored_at", TTL_SECONDS);
 applyRetention(db.fraud_alerts, "scored_at", TTL_SECONDS);
-applyRetention(db.stats_buckets, "bucket_start", TTL_SECONDS);
+
+// stats_buckets conserve les compteurs d'audit sans TTL (cf. contracts/mongodb_schemas.md).
+// Si un ancien index TTL existait sur bucket_start, le retirer proprement.
+const existingStatsBucketIdx = findSingleFieldIndex(db.stats_buckets, "bucket_start");
+if (existingStatsBucketIdx && existingStatsBucketIdx.expireAfterSeconds !== undefined) {
+    db.stats_buckets.dropIndex(existingStatsBucketIdx.name);
+    db.stats_buckets.createIndex({ bucket_start: 1 }, { background: true });
+    print("[mongo-init] stats_buckets.bucket_start TTL retire (index simple restaure)");
+}
 
 print(
     "[mongo-init] Base 'fraud' prete. Retention=" +

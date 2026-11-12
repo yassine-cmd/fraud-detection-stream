@@ -109,6 +109,16 @@ def test_stream_stats_alerts(c):
     a = c.get(f"{P}/alerts/latest?limit=5").json()
     assert 0 < len(a) <= 5 and "timestamp" in a[0] and a[0]["decision"] == "BLOCKED"
 
+    tx_id = a[0]["transaction_id"]
+    rev = c.patch(
+        f"{P}/alerts/{tx_id}/review",
+        json={"review_status": "Confirmé par analyste", "review_tone": "danger", "analyst_note": "Vérifié"},
+    )
+    assert rev.status_code == 200
+    assert rev.json()["review_status"] == "Confirmé par analyste"
+    assert rev.json()["analyst_note"] == "Vérifié"
+    assert c.patch(f"{P}/alerts/tx_inexistant/review", json={"analyst_note": "x"}).status_code == 404
+
     c.post(f"{P}/stream/control", json={"action": "stop"})
     assert c.get(f"{P}/stream/status").json()["is_running"] is False
 

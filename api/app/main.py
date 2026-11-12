@@ -4,11 +4,12 @@ Préfixe /api/v1 ; Swagger sur /docs ; CORS activé pour l'origine du front-end.
 Le front ne communique qu'avec cette API : aucune logique ML côté navigateur.
 """
 import logging
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -18,6 +19,7 @@ from .backends import BackendError, make_backend
 from .model import ModelService
 from .schemas import (
     AlertOut,
+    AlertReviewIn,
     BreakdownOut,
     HealthOut,
     LatencyOut,
@@ -105,6 +107,13 @@ def _window(value: str) -> int:
     return seconds
 
 
+def _require_admin_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
+    if not config.ADMIN_API_KEY:
+        return
+    if not x_api_key or not secrets.compare_digest(x_api_key, config.ADMIN_API_KEY):
+        raise HTTPException(401, "Clé API invalide ou manquante")
+
+
 @router.get("/health", response_model=HealthOut, tags=["system"])
 def health():
     model: ModelService = state["model"]
@@ -151,7 +160,7 @@ def predict(
         probability = model.predict_proba(data)
     except Exception as exc:
         log.exception("Erreur d'inférence")
-        raise HTTPException(500, f"Erreur d'inférence : {exc}") from exc
+        raise HTTPException(500, "Erreur interne d'inférence") from exc
     is_fraud = model.decide(probability)
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
     decision = "BLOCKED" if is_fraud else "ALLOWED"
@@ -235,7 +244,28 @@ def alerts_latest(limit: int = Query(20, ge=1, le=100)):
     return state["backend"].latest_alerts(limit)
 
 
-@router.post("/stream/control", response_model=StreamStatusOut, tags=["simulator"])
+@router.patch(
+    "/alerts/{transaction_id}/review",
+    response_model=AlertOut,
+    tags=["stats"],
+    dependencies=[Depends(_require_admin_key)],
+)
+def review_alert(transaction_id: str, review: AlertReviewIn):
+    payload = review.model_dump(exclude_none=True)
+    if not payload:
+        raise HTTPException(422, "Au moins un champ de revue est requis")
+    updated = state["backend"].review_alert(transaction_id, payload)
+    if updated is None:
+        raise HTTPException(404, "Alerte introuvable")
+    return updated
+
+
+@router.post(
+    "/stream/control",
+    response_model=StreamStatusOut,
+    tags=["simulator"],
+    dependencies=[Depends(_require_admin_key)],
+)
 def stream_control(cmd: StreamControlIn):
     return state["backend"].stream_control(cmd.model_dump(exclude_none=True))
 

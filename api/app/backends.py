@@ -34,6 +34,27 @@ class BackendError(Exception):
         self.status_code = status_code
 
 
+def _serialize_alert(doc: dict) -> dict:
+    item = {
+        "transaction_id": str(doc.get("transaction_id") or doc.get("_id", "")),
+        "timestamp": timestamp_to_iso(doc.get("scored_at") or doc.get("timestamp")),
+        "type": str(doc.get("type", "")),
+        "amount": round(_safe_float(doc.get("amount")), 2),
+        "probability": round(_safe_float(doc.get("probability")), 6),
+        "decision": str(doc.get("decision", "BLOCKED")),
+        "model_version": str(doc.get("model_version", "")),
+    }
+    for f in ("oldbalanceOrg", "newbalanceOrig", "oldbalanceDest", "newbalanceDest"):
+        if f in doc and doc[f] is not None:
+            item[f] = round(_safe_float(doc[f]), 2)
+    for f in ("nameOrig", "nameDest", "review_status", "review_tone", "analyst_note"):
+        if doc.get(f) is not None and doc.get(f) != "":
+            item[f] = str(doc[f])
+    if doc.get("reviewed_at") is not None:
+        item["reviewed_at"] = timestamp_to_iso(doc["reviewed_at"])
+    return item
+
+
 # --------------------------------------------------------------------------- helpers
 def _safe_int(value: Any, default: int = 0) -> int:
     try:
@@ -332,27 +353,34 @@ class RealBackend:
                 .sort("scored_at", -1)
                 .limit(limit)
             )
-            out = []
-            for doc in docs:
-                item = {
-                    "transaction_id": str(doc.get("transaction_id") or doc.get("_id", "")),
-                    "timestamp": timestamp_to_iso(doc.get("scored_at") or doc.get("timestamp")),
-                    "type": str(doc.get("type", "")),
-                    "amount": round(_safe_float(doc.get("amount")), 2),
-                    "probability": round(_safe_float(doc.get("probability")), 6),
-                    "decision": str(doc.get("decision", "BLOCKED")),
-                    "model_version": str(doc.get("model_version", "")),
-                }
-                for f in ("oldbalanceOrg", "newbalanceOrig", "oldbalanceDest", "newbalanceDest"):
-                    if f in doc and doc[f] is not None:
-                        item[f] = round(_safe_float(doc[f]), 2)
-                for f in ("nameOrig", "nameDest"):
-                    if f in doc and doc[f]:
-                        item[f] = str(doc[f])
-                out.append(item)
-            return out
+            return [_serialize_alert(doc) for doc in docs]
         except Exception as exc:
             raise BackendError(f"MongoDB indisponible : {exc}") from exc
+
+    def review_alert(self, transaction_id: str, payload: dict) -> Optional[dict]:
+        from pymongo import ReturnDocument
+
+        now = datetime.now(timezone.utc)
+        update_fields: Dict[str, Any] = {"reviewed_at": now}
+        for key in ("review_status", "review_tone", "analyst_note"):
+            if key in payload and payload[key] is not None:
+                update_fields[key] = str(payload[key])
+        try:
+            doc = self.db.fraud_alerts.find_one_and_update(
+                {"_id": transaction_id},
+                {"$set": update_fields},
+                return_document=ReturnDocument.AFTER,
+            )
+            if doc is None:
+                return None
+            self.db.transactions.update_one(
+                {"_id": transaction_id},
+                {"$set": update_fields},
+            )
+        except Exception as exc:
+            raise BackendError(f"MongoDB indisponible : {exc}") from exc
+
+        return _serialize_alert(doc)
 
     # ---- simulateur (serveur HTTP interne, réseau Docker)
     def _simulator_request(self, method: str, path: str, payload: Optional[dict] = None) -> dict:
@@ -581,6 +609,17 @@ class MockBackend:
     def latest_alerts(self, limit: int) -> List[dict]:
         with self._lock:
             return [dict(alert) for alert in self._alerts[:limit]]
+
+    def review_alert(self, transaction_id: str, payload: dict) -> Optional[dict]:
+        with self._lock:
+            for alert in self._alerts:
+                if alert.get("transaction_id") == transaction_id:
+                    for key in ("review_status", "review_tone", "analyst_note"):
+                        if key in payload and payload[key] is not None:
+                            alert[key] = str(payload[key])
+                    alert["reviewed_at"] = now_iso_ms()
+                    return dict(alert)
+        return None
 
     def stream_control(self, payload: dict) -> dict:
         with self._lock:

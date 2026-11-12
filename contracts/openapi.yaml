@@ -161,6 +161,31 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/AlertItem'
+  /api/v1/alerts/{transaction_id}/review:
+    patch:
+      summary: Enregistre la décision ou note d'audit d'un analyste sur une alerte
+      operationId: reviewAlert
+      parameters:
+        - name: transaction_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AlertReviewRequest'
+      responses:
+        '200':
+          description: Alerte mise à jour
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertItem'
+        '404':
+          description: Alerte introuvable
   /api/v1/stream/control:
     post:
       summary: Contrôle du simulateur de trafic
@@ -518,6 +543,33 @@ components:
         nameDest:
           type: string
           nullable: true
+        review_status:
+          type: string
+          nullable: true
+        review_tone:
+          type: string
+          enum: [danger, success, warning, info]
+          nullable: true
+        analyst_note:
+          type: string
+          nullable: true
+        reviewed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    AlertReviewRequest:
+      type: object
+      properties:
+        review_status:
+          type: string
+          maxLength: 64
+        review_tone:
+          type: string
+          enum: [danger, success, warning, info]
+        analyst_note:
+          type: string
+          maxLength: 1000
 
     StreamControlRequest:
       type: object

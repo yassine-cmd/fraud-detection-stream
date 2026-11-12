@@ -10,6 +10,7 @@ depuis model.joblib et diffuse via une variable broadcast.
 """
 
 import os
+import time
 from datetime import datetime, timezone
 
 import joblib
@@ -61,15 +62,23 @@ SCHEMA = StructType(
 
 GLOBAL_MODEL = None
 GLOBAL_MONGO = None
+_EXECUTOR_MONGO = {}
 
 
-def get_mongo_db():
+def get_mongo_db(uri: str = MONGO_URI, db_name: str = MONGO_DB):
     global GLOBAL_MONGO
-    if GLOBAL_MONGO is None:
-        GLOBAL_MONGO = MongoClient(
-            MONGO_URI, connectTimeoutMS=5000, serverSelectionTimeoutMS=5000
+    client = _EXECUTOR_MONGO.get(uri)
+    if client is None:
+        client = MongoClient(
+            uri,
+            connectTimeoutMS=5000,
+            serverSelectionTimeoutMS=5000,
+            maxPoolSize=32,
         )
-    return GLOBAL_MONGO[MONGO_DB]
+        _EXECUTOR_MONGO[uri] = client
+    if uri == MONGO_URI:
+        GLOBAL_MONGO = client
+    return client[db_name]
 
 
 def load_model():
@@ -222,197 +231,248 @@ def _tx_update(transaction_id, tx_doc):
     )
 
 
-def process_batch(batch_df, batch_id):
-    """Execute pour chaque micro-batch Spark Structured Streaming."""
-    batch_df = batch_df.persist()
-    total_count = batch_df.count()
+def make_process_batch(threshold: float, model_version: str):
+    """Construit le handler foreachBatch avec scoring + ecritures en une seule passe."""
 
-    if total_count == 0:
-        batch_df.unpersist()
-        return
+    mongo_enabled = MONGO_ENABLED
+    mongo_uri = MONGO_URI
+    mongo_db_name = MONGO_DB
 
-    pdf = batch_df.toPandas()
-    if len(pdf) == 0:
-        batch_df.unpersist()
-        return
-
-    valid_mask = pdf["transaction_id"].notna() & pdf["transaction_id"].astype(str).str.startswith("tx_")
-    pdf_valid = pdf[valid_mask].copy()
-
-    invalid_count = len(pdf) - len(pdf_valid)
-    if invalid_count:
-        sample_ids = (
-            pdf.loc[~valid_mask, "transaction_id"].astype(str).head(5).tolist()
-        )
-        print(
-            f"[batch {batch_id}] {invalid_count} message(s) invalide(s) ignore(s). "
-            f"Exemples: {sample_ids}",
-            flush=True,
+    def process_batch(batch_df, batch_id):
+        """Execute pour chaque micro-batch Spark Structured Streaming."""
+        t0 = time.perf_counter()
+        valid_df = batch_df.filter(
+            F.col("transaction_id").isNotNull() & F.col("transaction_id").startswith("tx_")
         )
 
-    if len(pdf_valid) == 0:
-        batch_df.unpersist()
-        return
+        now_utc = datetime.now(timezone.utc)
+        scored_at_iso = now_utc.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-    now_utc = datetime.now(timezone.utc)
-    scored_at_iso = now_utc.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        def process_partition(rows):
+            import math
+            import pymongo
+            from datetime import datetime, timezone
+            from pymongo import MongoClient, UpdateOne
 
-    model = load_model()
-    threshold = float(getattr(model, "threshold", 0.5)) if model is not None else 0.5
-    model_version = (
-        str(getattr(model, "model_version", "v1.0.0-fallback"))
-        if model is not None
-        else "v1.0.0-fallback"
-    )
+            part_db = None
+            if mongo_enabled:
+                clients = getattr(pymongo, "_sentinel_mongo_clients", None)
+                if clients is None:
+                    clients = {}
+                    setattr(pymongo, "_sentinel_mongo_clients", clients)
+                client = clients.get(mongo_uri)
+                if client is None:
+                    client = MongoClient(
+                        mongo_uri,
+                        connectTimeoutMS=5000,
+                        serverSelectionTimeoutMS=5000,
+                        maxPoolSize=16,
+                    )
+                    clients[mongo_uri] = client
+                part_db = client[mongo_db_name]
 
-    # 1. Registre d'idempotence : trace d'audit, pas un verrou.
-    #    Un rejeu Spark (meme batch_id) doit re-executer les ecritures ci-dessous,
-    #    car celles-ci sont idempotentes (upserts + $set par batch).
-    db = None
-    if MONGO_ENABLED:
-        db = get_mongo_db()
+            def _flt(val, default=0.0):
+                try:
+                    if val is None:
+                        return default
+                    f = float(val)
+                    return default if math.isnan(f) else f
+                except (TypeError, ValueError):
+                    return default
+
+            def _int(val, default=1):
+                try:
+                    return default if val is None else int(val)
+                except (TypeError, ValueError):
+                    return default
+
+            def _str(val, default=""):
+                if val is None:
+                    return default
+                s = str(val)
+                return default if s.lower() == "nan" else s
+
+            def _iso(val):
+                if not val:
+                    return now_utc
+                try:
+                    dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+                    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                except Exception:
+                    return now_utc
+
+            tx_ops = []
+            alert_ops = []
+            part_count = 0
+            part_frauds = 0
+            part_fraud_amount = 0.0
+
+            def _flush():
+                if part_db is None:
+                    tx_ops.clear()
+                    alert_ops.clear()
+                    return
+                if tx_ops:
+                    part_db.transactions.bulk_write(tx_ops, ordered=False)
+                    tx_ops.clear()
+                if alert_ops:
+                    part_db.fraud_alerts.bulk_write(alert_ops, ordered=False)
+                    alert_ops.clear()
+
+            for row in rows:
+                part_count += 1
+                probability = _flt(row["probability"], 0.0)
+                is_fraud = bool(probability >= threshold)
+                decision = "BLOCKED" if is_fraud else "ALLOWED"
+                amount_val = _flt(row["amount"], 0.0)
+
+                if is_fraud:
+                    part_frauds += 1
+                    part_fraud_amount += amount_val
+
+                if part_db is not None:
+                    produced_at = _iso(row["produced_at"])
+                    transaction_id = _str(row["transaction_id"])
+                    tx_type = _str(row["type"], "TRANSFER")
+                    old_orig = _flt(row["oldbalanceOrg"], 0.0)
+                    new_orig = _flt(row["newbalanceOrig"], 0.0)
+                    old_dest = _flt(row["oldbalanceDest"], 0.0)
+                    new_dest = _flt(row["newbalanceDest"], 0.0)
+                    name_orig = _str(row["nameOrig"], "")
+                    name_dest = _str(row["nameDest"], "")
+
+                    tx_doc = {
+                        "step": _int(row["step"], 1),
+                        "type": tx_type,
+                        "amount": amount_val,
+                        "oldbalanceOrg": old_orig,
+                        "newbalanceOrig": new_orig,
+                        "oldbalanceDest": old_dest,
+                        "newbalanceDest": new_dest,
+                        "nameOrig": name_orig,
+                        "nameDest": name_dest,
+                        "probability": probability,
+                        "threshold": threshold,
+                        "is_fraud": is_fraud,
+                        "decision": decision,
+                        "model_version": model_version,
+                        "produced_at": produced_at,
+                        "scored_at": now_utc,
+                        "source": "stream",
+                    }
+                    tx_ops.append(
+                        UpdateOne(
+                            {"_id": transaction_id},
+                            [
+                                {"$set": tx_doc},
+                                {
+                                    "$set": {
+                                        "written_at": "$$NOW",
+                                        "pipeline_latency_ms": {
+                                            "$toDouble": {
+                                                "$max": [
+                                                    0,
+                                                    {"$subtract": ["$$NOW", "$produced_at"]},
+                                                ]
+                                            }
+                                        },
+                                    }
+                                },
+                            ],
+                            upsert=True,
+                        )
+                    )
+
+                    if is_fraud:
+                        alert_ops.append(
+                            UpdateOne(
+                                {"_id": transaction_id},
+                                {
+                                    "$set": {
+                                        "transaction_id": transaction_id,
+                                        "timestamp": scored_at_iso,
+                                        "scored_at": now_utc,
+                                        "type": tx_type,
+                                        "amount": amount_val,
+                                        "oldbalanceOrg": old_orig,
+                                        "newbalanceOrig": new_orig,
+                                        "oldbalanceDest": old_dest,
+                                        "newbalanceDest": new_dest,
+                                        "nameOrig": name_orig,
+                                        "nameDest": name_dest,
+                                        "probability": probability,
+                                        "model_version": model_version,
+                                        "decision": decision,
+                                    }
+                                },
+                                upsert=True,
+                            )
+                        )
+
+                    if len(tx_ops) >= 1000:
+                        _flush()
+
+            _flush()
+            yield (part_count, part_frauds, part_fraud_amount)
+
         try:
-            db.processed_batches.insert_one(
-                {
-                    "_id": batch_id,
-                    "processed_at": now_utc,
-                    "record_count": total_count,
-                }
-            )
-        except DuplicateKeyError:
-            print(
-                f"[batch {batch_id}] deja vu -> rejeu idempotent.",
-                flush=True,
-            )
-        except Exception as e:
-            print(f"[Spark Mongo Error] processed_batches verification: {e}", flush=True)
-            batch_df.unpersist()
-            raise
+            part_stats = valid_df.rdd.mapPartitions(process_partition).collect()
+            total_count = sum(s[0] for s in part_stats)
+            if total_count == 0:
+                return
 
-    # 2. Preparation des documents MongoDB
-    tx_ops = []
-    alert_ops = []
-    bucket_counts = {}
+            fraud_count = sum(s[1] for s in part_stats)
+            fraud_amount_total = sum(s[2] for s in part_stats)
 
-    fraud_count = 0
-    fraud_amount_total = 0.0
-    latencies = []
-
-    for row in pdf_valid.to_dict("records"):
-        probability = safe_float(row.get("probability"), 0.0)
-        is_fraud = bool(probability >= threshold)
-        decision = "BLOCKED" if is_fraud else "ALLOWED"
-
-        produced_at = parse_iso(row.get("produced_at"))
-        latency_ms = max(0.0, (now_utc - produced_at).total_seconds() * 1000.0)
-        latencies.append(latency_ms)
-
-        transaction_id = safe_str(row.get("transaction_id"))
-        tx_doc = {
-            "step": safe_int(row.get("step"), 1),
-            "type": safe_str(row.get("type"), "TRANSFER"),
-            "amount": safe_float(row.get("amount"), 0.0),
-            "oldbalanceOrg": safe_float(row.get("oldbalanceOrg"), 0.0),
-            "newbalanceOrig": safe_float(row.get("newbalanceOrig"), 0.0),
-            "oldbalanceDest": safe_float(row.get("oldbalanceDest"), 0.0),
-            "newbalanceDest": safe_float(row.get("newbalanceDest"), 0.0),
-            "nameOrig": safe_str(row.get("nameOrig"), ""),
-            "nameDest": safe_str(row.get("nameDest"), ""),
-            "probability": probability,
-            "threshold": threshold,
-            "is_fraud": is_fraud,
-            "decision": decision,
-            "model_version": model_version,
-            "produced_at": produced_at,
-            "scored_at": now_utc,
-            "source": "stream",
-        }
-        # pipeline_latency_ms est calcule par MongoDB au moment de l'ecriture
-        # effective (voir _tx_update), pas avant le bulk_write.
-        tx_ops.append(_tx_update(transaction_id, tx_doc))
-
-        if is_fraud:
-            fraud_count += 1
-            fraud_amount_total += tx_doc["amount"]
-            alert_ops.append(
-                UpdateOne(
-                    {"_id": transaction_id},
-                    {
-                        "$set": {
-                            "transaction_id": transaction_id,
-                            "timestamp": scored_at_iso,
-                            "scored_at": now_utc,
-                            "type": tx_doc["type"],
-                            "amount": tx_doc["amount"],
-                            "oldbalanceOrg": tx_doc["oldbalanceOrg"],
-                            "newbalanceOrig": tx_doc["newbalanceOrig"],
-                            "oldbalanceDest": tx_doc["oldbalanceDest"],
-                            "newbalanceDest": tx_doc["newbalanceDest"],
-                            "nameOrig": tx_doc["nameOrig"],
-                            "nameDest": tx_doc["nameDest"],
-                            "probability": probability,
-                            "model_version": model_version,
-                            "decision": decision,
+            db = None
+            if mongo_enabled:
+                db = get_mongo_db(mongo_uri, mongo_db_name)
+                try:
+                    db.processed_batches.insert_one(
+                        {
+                            "_id": batch_id,
+                            "processed_at": now_utc,
+                            "record_count": total_count,
                         }
-                    },
-                    upsert=True,
+                    )
+                except DuplicateKeyError:
+                    print(
+                        f"[batch {batch_id}] deja vu -> rejeu idempotent.",
+                        flush=True,
+                    )
+
+                bucket_sec = (now_utc.second // 10) * 10
+                bucket_key = now_utc.replace(second=bucket_sec, microsecond=0).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
                 )
-            )
-
-        # Agregation fenetre 10s
-        bucket_sec = (now_utc.second // 10) * 10
-        bucket_key = now_utc.replace(second=bucket_sec, microsecond=0).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
-        bucket = bucket_counts.setdefault(
-            bucket_key, {"total_tx": 0, "total_frauds": 0, "fraud_amount": 0.0}
-        )
-        bucket["total_tx"] += 1
-        if is_fraud:
-            bucket["total_frauds"] += 1
-            bucket["fraud_amount"] += tx_doc["amount"]
-
-    # 3. Ecritures idempotentes
-    if MONGO_ENABLED and db is not None:
-        try:
-            if tx_ops:
-                db.transactions.bulk_write(tx_ops, ordered=False)
-            if alert_ops:
-                db.fraud_alerts.bulk_write(alert_ops, ordered=False)
-
-            # Un seul bucket par batch : now_utc est fixe pour tout le micro-batch.
-            # _id = batch_id + $set => un rejeu ecrase les memes compteurs
-            # au lieu de les incrementer une seconde fois.
-            for bucket_key, bucket_value in bucket_counts.items():
                 db.stats_buckets.update_one(
                     {"_id": batch_id},
                     {
                         "$set": {
                             "batch_id": batch_id,
                             "bucket_start": bucket_key,
-                            "total_tx": bucket_value["total_tx"],
-                            "total_frauds": bucket_value["total_frauds"],
-                            "fraud_amount": bucket_value["fraud_amount"],
+                            "total_tx": total_count,
+                            "total_frauds": fraud_count,
+                            "fraud_amount": fraud_amount_total,
                             "model_version": model_version,
                         }
                     },
                     upsert=True,
                 )
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            mongo_state = "ON" if mongo_enabled and db is not None else "OFF"
+            print(
+                f"[batch {batch_id}] Traite : {total_count} tx | Fraudes : {fraud_count} "
+                f"| Montant bloque : {fraud_amount_total:,.2f} $ | Duree batch : {elapsed_ms:.1f} ms "
+                f"| Mongo : {mongo_state}",
+                flush=True,
+            )
         except Exception as e:
-            print(f"[Spark Mongo Write Error] {e}", flush=True)
-            batch_df.unpersist()
+            print(f"[Spark Batch Error] batch {batch_id}: {e}", flush=True)
             raise
 
-    avg_latency = sum(latencies) / len(latencies) if latencies else 0.0
-    mongo_state = "ON" if MONGO_ENABLED and db is not None else "OFF"
-    print(
-        f"[batch {batch_id}] Traite : {len(pdf_valid)} tx | Fraudes : {fraud_count} "
-        f"| Montant bloque : {fraud_amount_total:,.2f} $ | Latence scoring moy : {avg_latency:.1f} ms "
-        f"| Mongo : {mongo_state}",
-        flush=True,
-    )
-
-    batch_df.unpersist()
+    return process_batch
 
 
 def main():
@@ -486,8 +546,9 @@ def main():
     )
 
     # Lancement Structured Streaming foreachBatch
+    batch_handler = make_process_batch(threshold=threshold, model_version=model_version)
     query = (
-        parsed.writeStream.foreachBatch(process_batch)
+        parsed.writeStream.foreachBatch(batch_handler)
         .option("checkpointLocation", CHECKPOINT)
         .trigger(processingTime=f"{TRIGGER_SECONDS} seconds")
         .start()
